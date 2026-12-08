@@ -1,109 +1,608 @@
 #!/bin/sh
 set -eu
 
-# tcpm - tiny source-based package manager for TacoLinux
-# Package source: a git repo (or tar.gz URL) containing <name>/build.
-# The build script runs with DESTDIR and PREFIX set and must install into DESTDIR.
+# tcpm - TacoLinux source package manager
+# - auto-detects build systems (make/cmake/meson/autotools/python/cargo/go)
+# - resolves recipe dependencies recursively
+# - includes built-in recipes for common packages
 
 PREFIX="${PREFIX:-/usr/local}"
 DB="${TCPM_DB:-/var/lib/tcpm/db}"
 CACHE="${TCPM_CACHE:-/var/cache/tcpm}"
 SRC="$CACHE/src"
 BIN="$CACHE/bin"
+RECIPES="${TCPM_RECIPES:-/usr/share/tcpm/recipes}"
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo 1)}"
+
+RED='\033[31m'; GRN='\033[32m'; YLW='\033[33m'; CYN='\033[36m'; RST='\033[0m'
+log()  { printf '%b==>%b %s\n' "$GRN" "$RST" "$*"; }
+warn() { printf '%bwarn:%b %s\n' "$YLW" "$RST" "$*" >&2; }
+err()  { printf '%btcpm:%b %s\n' "$RED" "$RST" "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+TCPM_MAIN_REPO="${TCPM_MAIN_REPO:-tacolinux/tcpm-main}"
+TCPM_RECIPE_REPO="${TCPM_RECIPE_REPO:-tacolinux/tcpm-recipe}"
+TCPM_MAIN_BRANCH="${TCPM_MAIN_BRANCH:-main}"
+TCPM_RECIPE_BRANCH="${TCPM_RECIPE_BRANCH:-main}"
 
 usage() {
     cat <<'EOF'
-tcpm - TacoLinux source package manager
+tcpm - TacoLinux package manager
 
 Usage:
-  tcpm install <git-url|tarball-url|local-dir> <name>
-  tcpm remove  <name>
-  tcpm list
-  tcpm installed <name>
+  tcpm <name>                          install a package
+  tcpm install <name>                  same as above
+  tcpm install <url|path> [name]       build & install from source (auto-detects build system)
+  tcpm remove <name>                   remove installed package files
+  tcpm list                            list installed packages
+  tcpm installed <name>                check if installed
+  tcpm info <name>                     show recipe info
+  tcpm deps <name>                     show dependency tree
+  tcpm update                          refresh recipe index
 
-Package layout: <name>/build (executable). The build script runs in that
-directory with DESTDIR and PREFIX set, e.g.:
-  #!/bin/sh
-  make
-  make DESTDIR="$DESTDIR" PREFIX="$PREFIX" install
+Examples:
+  tcpm python
+  tcpm gcc
+  tcpm xfce
+
+Binary packages are fetched from tcpm-main; recipes from tcpm-recipe.
 EOF
 }
 
 ensure_dirs() { mkdir -p "$DB" "$SRC" "$BIN"; }
 
-fetch_src() {
+have_recipe() { [ -f "$RECIPES/$1.recipe" ]; }
+
+load_recipe() {
+    # resets recipe vars then sources recipe file
+    NAME="" VERSION="" URL="" DEPS="" BUILD_SYS="" CONFIGURE_ARGS="" CMAKE_ARGS="" MESON_ARGS="" MAKE_ARGS="" GIT_SUBMODULES="" SOURCE_DIR="" TYPE=""
+    unset -f do_build 2>/dev/null || true
+    [ -f "$RECIPES/$1.recipe" ] || return 1
+    # shellcheck disable=SC1090
+    . "$RECIPES/$1.recipe"
+    NAME="${NAME:-$1}"
+    return 0
+}
+
+is_installed() { [ -f "$DB/$1.files" ]; }
+
+# ---------- remote repos (binary + recipe) ----------
+raw_main() { printf 'https://github.com/%s/raw/%s' "$TCPM_MAIN_REPO" "$TCPM_MAIN_BRANCH"; }
+raw_recipe() { printf 'https://raw.githubusercontent.com/%s/%s' "$TCPM_RECIPE_REPO" "$TCPM_RECIPE_BRANCH"; }
+
+fetch_url() {
+    url="$1"; out="$2"
+    if command -v curl >/dev/null 2>&1; then curl -fL --retry 2 -o "$out" "$url";
+    elif command -v wget >/dev/null 2>&1; then wget -O "$out" "$url";
+    else die "need curl or wget to fetch $url"; fi
+}
+
+remote_recipe_fetch() {
+    name="$1"
+    mkdir -p "$RECIPES"
+    # try NAME-VERSION.tcpm.recipe not knowable without index; try common patterns
+    tmp="$(mktemp "${TMPDIR:-/tmp}/tcpm-recipe.XXXXXX")"
+    # index lookup
+    if [ -f "$CACHE/recipe-index" ]; then
+        rf=$(grep -E "^${name}\|" "$CACHE/recipe-index" 2>/dev/null | head -1 | cut -d'|' -f2 || true)
+        if [ -n "$rf" ] && fetch_url "$(raw_recipe)/$rf" "$tmp" 2>/dev/null; then
+            mv "$tmp" "$RECIPES/$name.recipe"; return 0
+        fi
+    fi
+    # try direct NAME-VERSIONless and VERSIONED names by probing index file
+    if fetch_url "$(raw_recipe)/index" "$tmp.idx" 2>/dev/null; then
+        mv "$tmp.idx" "$CACHE/recipe-index"
+        rf=$(grep -E "^${name}\|" "$CACHE/recipe-index" 2>/dev/null | head -1 | cut -d'|' -f2 || true)
+        if [ -n "$rf" ] && fetch_url "$(raw_recipe)/$rf" "$tmp" 2>/dev/null; then
+            mv "$tmp" "$RECIPES/$name.recipe"; return 0
+        fi
+    fi
+    # try plain <name>.tcpm.recipe
+    if fetch_url "$(raw_recipe)/${name}.tcpm.recipe" "$tmp" 2>/dev/null; then
+        mv "$tmp" "$RECIPES/$name.recipe"; return 0
+    fi
+    rm -f "$tmp" "$tmp.idx"
+    return 1
+}
+
+remote_binary_fetch() {
+    name="$1"
+    mkdir -p "$BIN"
+    tmp="$(mktemp "${TMPDIR:-/tmp}/tcpm-bin.XXXXXX")"
+    # index lookup
+    if [ -f "$CACHE/bin-index" ]; then
+        bf=$(grep -E "^${name}\|" "$CACHE/bin-index" 2>/dev/null | head -1 | cut -d'|' -f2 || true)
+        if [ -n "$bf" ] && fetch_url "$(raw_main)/$bf" "$tmp" 2>/dev/null; then
+            echo "$tmp"; return 0
+        fi
+    fi
+    if fetch_url "$(raw_main)/index" "$tmp.idx" 2>/dev/null; then
+        mv "$tmp.idx" "$CACHE/bin-index"
+        bf=$(grep -E "^${name}\|" "$CACHE/bin-index" 2>/dev/null | head -1 | cut -d'|' -f2 || true)
+        if [ -n "$bf" ] && fetch_url "$(raw_main)/$bf" "$tmp" 2>/dev/null; then
+            echo "$tmp"; return 0
+        fi
+    fi
+    # try NAME-1.0.tcpm as fallback
+    if fetch_url "$(raw_main)/${name}-1.0.tcpm" "$tmp" 2>/dev/null; then
+        echo "$tmp"; return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+install_binary_archive() {
+    name="$1" archive="$2"
+    ensure_dirs
+    if is_installed "$name"; then
+        log "$name is already installed (use tcpm remove $name first to reinstall)"
+        return 0
+    fi
+    log "Installing binary $name"
+    tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/tcpm-bininst.XXXXXX")"
+    tar --zstd -xf "$archive" -C "$tmpdir"
+    # copy payload (exclude .tcpm metadata)
+    (cd "$tmpdir" && find . -mindepth 1 | sed 's#^\./##' | grep -v '^\.tcpm$' | grep -v '^\.tcpm/' > "$tmpdir/.files")
+    # install files
+    (cd "$tmpdir" && tar --zstd -cf - --exclude='./.tcpm' .) | (cd / && tar --zstd -xf -)
+    grep -v '^\.tcpm' "$tmpdir/.files" | grep -v '/$' > "$DB/$name.files" || true
+    rm -rf "$tmpdir" "$archive"
+    log "$name installed (binary)"
+}
+
+# ---------- dependency resolution ----------
+# prints deps in install order (deps first), one per line
+
+recipe_deps() {
+    rf="$RECIPES/$1.recipe"
+    [ -f "$rf" ] || return 0
+    line=$(grep -E '^DEPS=' "$rf" 2>/dev/null | head -1 || true)
+    [ -n "$line" ] || return 0
+    val=${line#DEPS=}
+    val=$(printf '%s' "$val" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")
+    for d in $val; do printf '%s\n' "$d"; done
+}
+
+resolve_deps() {
+    target="$1"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$target" "$RECIPES" "$DB" <<'PY'
+import os, sys
+target, recipes, db = sys.argv[1], sys.argv[2], sys.argv[3]
+seen=set(); order=[]
+def installed(n): return os.path.exists(os.path.join(db, n+'.files'))
+def deps(n):
+    p=os.path.join(recipes, n+'.recipe')
+    if not os.path.exists(p): return []
+    d=[]
+    for line in open(p):
+        line=line.strip()
+        if line.startswith('DEPS='):
+            val=line.split('=',1)[1].strip().strip('"').strip("'")
+            d=[x for x in val.split() if x]
+    return d
+def visit(n, stack):
+    if n in stack: return
+    if n in seen: return
+    for d in deps(n):
+        if not installed(d):
+            visit(d, stack+[n])
+    seen.add(n); order.append(n)
+visit(target, [])
+print('\n'.join(order))
+PY
+        return
+    fi
+    _rdir="$(mktemp -d "${TMPDIR:-/tmp}/tcpm-deps.XXXXXX")"
+    : > "$_rdir/seen"; : > "$_rdir/order"
+    _dep_visit() {
+        _n="$1"; _stk="$2"
+        case " $_stk " in *" $_n "*) return 0 ;; esac
+        grep -qx "$_n" "$_rdir/seen" 2>/dev/null && return 0
+        for _d in $(recipe_deps "$_n"); do
+            if ! is_installed "$_d"; then _dep_visit "$_d" "$_stk $_n"; fi
+        done
+        if ! grep -qx "$_n" "$_rdir/seen" 2>/dev/null; then
+            echo "$_n" >> "$_rdir/seen"; echo "$_n" >> "$_rdir/order"
+        fi
+    }
+    _dep_visit "$target" ""
+    cat "$_rdir/order"
+    rm -rf "$_rdir"
+}
+
+# ---------- fetch ----------
+fetch_source() {
     src="$1" name="$2" work="$3"
     rm -rf "$work"; mkdir -p "$work"
     if [ -d "$src" ]; then
-        cp -a "$src/." "$work/"
+        log "copying local source: $src"
+        cp -a "$src/." "$work/src/"
+        echo "$work/src"
         return
     fi
     case "$src" in
-        *.tar.gz|*.tgz|*.tar.xz|*.tar.zst|*.tar.bz2)
-            echo "==> downloading $src"
-            if command -v wget >/dev/null 2>&1; then wget -O "$work/src.tar" "$src"
-            elif command -v curl >/dev/null 2>&1; then curl -L "$src" -o "$work/src.tar"
-            else echo "tcpm: need wget or curl to fetch tarball" >&2; exit 1; fi
-            tar -xf "$work/src.tar" -C "$work"
-            rm -f "$work/src.tar"
+        *.tar.gz|*.tgz|*.tar.bz2|*.tbz2|*.tar.xz|*.txz|*.tar.zst|*.tar.zstd)
+            log "downloading $src"
+            archive="$work/$(basename "$src")"
+            download "$src" "$archive"
+            mkdir -p "$work/src"
+            tar -xf "$archive" -C "$work/src" --strip-components=1 2>/dev/null || tar -xf "$archive" -C "$work/src"
+            rm -f "$archive"
+            echo "$work/src"
+            ;;
+        *.git|git://*|https://github.com/*|https://gitlab.com/*|https://codeberg.org/*|https://git.*)
+            fetch_git "$src" "$work/src"
+            echo "$work/src"
             ;;
         *)
-            if command -v git >/dev/null 2>&1; then
-                git clone --depth 1 "$src" "$work/src"
-                # move repo contents up if build is inside
-                if [ -d "$work/src" ]; then
-                    mv "$work/src/"* "$work/src/".[!.]* "$work/" 2>/dev/null || true
-                    rmdir "$work/src" 2>/dev/null || true
-                fi
+            # try git first, then treat as tarball URL
+            if fetch_git "$src" "$work/src" 2>/dev/null; then
+                echo "$work/src"
             else
-                echo "tcpm: git not found (install git, or pass a tarball URL / local dir)" >&2
-                exit 1
+                log "downloading $src"
+                archive="$work/src.archive"
+                download "$src" "$archive"
+                mkdir -p "$work/src"
+                tar -xf "$archive" -C "$work/src" --strip-components=1 2>/dev/null || tar -xf "$archive" -C "$work/src"
+                rm -f "$archive"
+                echo "$work/src"
             fi
             ;;
     esac
 }
 
-pkg_install() {
-    repo="${1:?source required}"
-    name="${2:?package name required}"
+download() {
+    url="$1" out="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fL --retry 3 -o "$out" "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -O "$out" "$url"
+    else
+        die "need curl or wget to download $url"
+    fi
+}
+
+fetch_git() {
+    url="$1" dest="$2"
+    command -v git >/dev/null 2>&1 || return 1
+    rm -rf "$dest"
+    if [ "${GIT_SUBMODULES:-}" = "yes" ]; then
+        git clone --depth 1 --recursive "$url" "$dest"
+    else
+        git clone --depth 1 "$url" "$dest"
+    fi
+}
+
+# ---------- build system detection ----------
+detect_build() {
+    dir="$1"
+    # explicit recipe hint
+    if [ -n "${BUILD_SYS:-}" ]; then echo "$BUILD_SYS"; return; fi
+    # custom build script wins
+    if [ -x "$dir/build" ] && [ ! -d "$dir/build" ]; then echo custom; return; fi
+    if [ -f "$dir/meson.build" ]; then echo meson; return; fi
+    if [ -f "$dir/CMakeLists.txt" ]; then echo cmake; return; fi
+    if [ -f "$dir/configure" ]; then echo autotools; return; fi
+    if [ -f "$dir/autogen.sh" ] || [ -f "$dir/bootstrap" ]; then echo autogen; return; fi
+    if [ -f "$dir/pyproject.toml" ] || [ -f "$dir/setup.py" ]; then echo python; return; fi
+    if [ -f "$dir/Cargo.toml" ]; then echo cargo; return; fi
+    if [ -f "$dir/go.mod" ]; then echo go; return; fi
+    if [ -f "$dir/Makefile" ] || [ -f "$dir/makefile" ] || [ -f "$dir/GNUmakefile" ]; then echo make; return; fi
+    # sometimes source is nested one level
+    echo unknown
+}
+
+run_build() {
+    dir="$1" dest="$2" name="$3"
+    # recipe-provided build function takes precedence
+    if type do_build >/dev/null 2>&1; then
+        log "build system: recipe ($name)"
+        (cd "$dir" && DESTDIR="$dest" PREFIX="$PREFIX" JOBS="$JOBS" do_build)
+        return
+    fi
+    bsys="$(detect_build "$dir")"
+    log "build system: $bsys ($name)"
+    case "$bsys" in
+        custom)
+            (cd "$dir" && DESTDIR="$dest" PREFIX="$PREFIX" JOBS="$JOBS" sh ./build)
+            ;;
+        meson)
+            command -v meson >/dev/null 2>&1 || die "meson not found (try: tcpm meson)"
+            command -v ninja >/dev/null 2>&1 || die "ninja not found (try: tcpm ninja)"
+            (cd "$dir" && meson setup build-tcpm --prefix="$PREFIX" --buildtype=release ${MESON_ARGS:-} && ninja -C build-tcpm -j"$JOBS" && DESTDIR="$dest" ninja -C build-tcpm install)
+            ;;
+        cmake)
+            command -v cmake >/dev/null 2>&1 || die "cmake not found (try: tcpm cmake)"
+            (cd "$dir" && cmake -S . -B build-tcpm -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_BUILD_TYPE=Release ${CMAKE_ARGS:-} && cmake --build build-tcpm -j"$JOBS" && DESTDIR="$dest" cmake --install build-tcpm)
+            ;;
+        autotools)
+            (cd "$dir" && ./configure --prefix="$PREFIX" ${CONFIGURE_ARGS:-} && make -j"$JOBS" && make DESTDIR="$dest" install)
+            ;;
+        autogen)
+            (cd "$dir"
+             if [ -x ./autogen.sh ]; then ./autogen.sh; elif [ -x ./bootstrap ]; then ./bootstrap; fi
+             ./configure --prefix="$PREFIX" ${CONFIGURE_ARGS:-} && make -j"$JOBS" && make DESTDIR="$dest" install)
+            ;;
+        make)
+            (cd "$dir" && make -j"$JOBS" PREFIX="$PREFIX" ${MAKE_ARGS:-} && make DESTDIR="$dest" PREFIX="$PREFIX" install)
+            ;;
+        python)
+            if command -v pip3 >/dev/null 2>&1; then
+                (cd "$dir" && pip3 install --root="$dest" --prefix="$PREFIX" --no-build-isolation .)
+            elif command -v python3 >/dev/null 2>&1; then
+                (cd "$dir" && python3 -m pip install --root="$dest" --prefix="$PREFIX" . 2>/dev/null || python3 setup.py install --root="$dest" --prefix="$PREFIX")
+            else
+                die "python3/pip3 not found (try: tcpm python)"
+            fi
+            ;;
+        cargo)
+            command -v cargo >/dev/null 2>&1 || die "cargo not found"
+            (cd "$dir" && cargo build --release ${MAKE_ARGS:-}
+             mkdir -p "$dest$PREFIX/bin"
+             # install built binaries
+             find target/release -maxdepth 1 -type f -executable -not -name '*.so' -not -name '*-*' | while read -r bin; do
+                 install -m755 "$bin" "$dest$PREFIX/bin/"
+             done)
+            ;;
+        go)
+            command -v go >/dev/null 2>&1 || die "go not found"
+            (cd "$dir" && GOBIN="$dest$PREFIX/bin" go install ${MAKE_ARGS:-} ./...)
+            ;;
+        unknown)
+            die "could not detect build system in $dir (no Makefile/CMakeLists.txt/meson.build/configure/build script found)"
+            ;;
+    esac
+}
+
+# ---------- install / remove ----------
+auto_deps_hint() {
+    # best-effort: look for pkg-config deps in meson/cmake and suggest/install known ones
+    dir="$1"
+    found=""
+    if [ -f "$dir/meson.build" ]; then
+        found=$(grep -oE "dependency\(['\"][a-zA-Z0-9_.+-]+['\"]" "$dir/meson.build" 2>/dev/null | sed "s/dependency(['\"]//;s/['\"]//" | sort -u || true)
+    fi
+    if [ -f "$dir/CMakeLists.txt" ]; then
+        found="$found $(grep -oE 'pkg_check_modules\([^ ]+ +[a-zA-Z0-9_.+-]+' "$dir/CMakeLists.txt" 2>/dev/null | awk '{print $2}' || true)"
+        found="$found $(grep -oE 'find_package\([A-Za-z0-9_]+' "$dir/CMakeLists.txt" 2>/dev/null | sed 's/find_package(//' || true)"
+    fi
+    for dep in $found; do
+        # map common pkg-config/cmake names to recipe names
+        map=""
+        case "$dep" in
+            zlib|ZLIB) map=zlib ;;
+            openssl|OpenSSL|libssl|libcrypto) map=openssl ;;
+            libffi) map=libffi ;;
+            ncurses|ncursesw) map=ncurses ;;
+            readline|Readline) map=readline ;;
+            sqlite3|SQLite3) map=sqlite ;;
+            bzip2|BZip2) map=bzip2 ;;
+            liblzma|LibLZMA) map=xz ;;
+            wayland-client|wayland-server|wayland-scanner|Wayland) map=wayland ;;
+            wayland-protocols) map=wayland-protocols ;;
+            xkbcommon|libxkbcommon) map=libxkbcommon ;;
+            libdrm) map=libdrm ;;
+            libinput) map=libinput ;;
+            pixman-1) map=pixman ;;
+            cairo) map=cairo ;;
+            pango|pangocairo) map=pango ;;
+            gmp) map=gmp ;;
+            mpfr) map=mpfr ;;
+            mpc|libmpc) map=mpc ;;
+        esac
+        if [ -n "$map" ] && have_recipe "$map" && ! is_installed "$map"; then
+            log "auto-detected dependency: $map (from $dep)"
+            pkg_install_one "$map"
+        fi
+    done
+}
+
+pkg_install_one() {
+    name="$1"
+    if is_installed "$name"; then
+        log "$name is already installed"
+        return 0
+    fi
+
+    # try local recipe, then remote recipe
+    if ! have_recipe "$name"; then
+        remote_recipe_fetch "$name" >/dev/null 2>&1 || true
+    fi
+
+    # binary package path (self-contained .tcpm from tcpm-main)
+    if have_recipe "$name"; then
+        load_recipe "$name"
+        if [ "${TYPE:-}" = "binary" ]; then
+            archive="$(remote_binary_fetch "$name")" || die "failed to fetch binary package '$name' from $TCPM_MAIN_REPO"
+            install_binary_archive "$name" "$archive"
+            return 0
+        fi
+    else
+        if archive="$(remote_binary_fetch "$name" 2>/dev/null)"; then
+            install_binary_archive "$name" "$archive"
+            return 0
+        fi
+        die "no recipe or binary package for '$name' (looked in $RECIPES/$name.recipe and $TCPM_MAIN_REPO)"
+    fi
+
+    # resolve/install deps first
+    if have_recipe "$name"; then
+        load_recipe "$name"
+        _pkg_deps="$DEPS"
+        for d in $_pkg_deps; do
+            if ! is_installed "$d"; then
+                log "dependency needed: $d (for $name)"
+                pkg_install_one "$d"
+            else
+                log "dependency ok: $d"
+            fi
+        done
+        # reload after deps (vars may have been clobbered by recursive load_recipe)
+        load_recipe "$name"
+    fi
+
     ensure_dirs
     work="$SRC/$name-src"
-    echo "==> fetching $name"
-    fetch_src "$repo" "$name" "$work"
-    bdir="$work/$name"
-    [ -x "$bdir/build" ] || bdir="$work"  # allow build at repo root
-    if [ ! -x "$bdir/build" ]; then
-        echo "tcpm: $name/build not found or not executable" >&2
-        exit 1
+    srcurl="${URL:-}"
+    if [ -z "$srcurl" ]; then
+        die "no source URL for '$name' (no recipe found at $RECIPES/$name.recipe)"
     fi
+
+    log "fetching $name ${VERSION:-}"
+    sdir="$(fetch_source "$srcurl" "$name" "$work")"
+    # if source extracted into a single top-level dir, descend into it
+    if [ ! -f "$sdir/Makefile" ] && [ ! -f "$sdir/CMakeLists.txt" ] && [ ! -f "$sdir/meson.build" ] && [ ! -f "$sdir/configure" ] && [ ! -x "$sdir/build" ] && [ ! -f "$sdir/setup.py" ] && [ ! -f "$sdir/pyproject.toml" ] && [ ! -f "$sdir/Cargo.toml" ] && [ ! -f "$sdir/go.mod" ]; then
+        inner="$(find "$sdir" -mindepth 1 -maxdepth 1 -type d | head -1 || true)"
+        if [ -n "$inner" ]; then sdir="$inner"; fi
+    fi
+    # allow recipe to specify a subdir
+    if [ -n "${SOURCE_DIR:-}" ] && [ -d "$sdir/$SOURCE_DIR" ]; then
+        sdir="$sdir/$SOURCE_DIR"
+    fi
+
+    # auto-detect and install known deps from build files
+    auto_deps_hint "$sdir"
+    # reload recipe vars (auto_deps_hint may have clobbered via load_recipe)
+    if have_recipe "$name"; then load_recipe "$name"; fi
+
     dest="$BIN/$name"
     rm -rf "$dest"; mkdir -p "$dest"
-    echo "==> building $name"
-    (cd "$bdir" && DESTDIR="$dest" PREFIX="$PREFIX" sh ./build)
-    echo "==> installing $name to /"
-    (cd "$dest" && find . -type f -o -type l) > "$DB/$name.files"
+    log "building $name ${VERSION:-}"
+    run_build "$sdir" "$dest" "$name"
+
+    log "installing $name to /"
+    (cd "$dest" && find . \( -type f -o -type l -o -type p \) | sed 's#^\./##') > "$DB/$name.files"
     (cd "$dest" && tar -cf - .) | (cd / && tar -xpf -)
-    echo "==> installed $name ($(wc -l < "$DB/$name.files") files)"
+    # run ldconfig if available and libs were installed
+    if grep -q '/lib' "$DB/$name.files" 2>/dev/null; then
+        command -v ldconfig >/dev/null 2>&1 && ldconfig 2>/dev/null || true
+    fi
+    printf '%s\n' "${VERSION:-unknown}" > "$DB/$name.version"
+    log "installed $name ${VERSION:-} ($(wc -l < "$DB/$name.files" | tr -d ' ') files)"
+}
+
+pkg_install() {
+    if [ $# -lt 1 ]; then die "install: missing package name or source"; fi
+    arg1="$1"; arg2="${2:-}"
+    ensure_dirs
+
+    # case 1: known recipe name
+    if have_recipe "$arg1"; then
+        pkg_install_one "$arg1"
+        return
+    fi
+
+    # case 2: local dir / url with explicit name
+    if [ -n "$arg2" ]; then
+        # build from source as named package (no recipe)
+        name="$arg2"; srcurl="$arg1"
+        if is_installed "$name"; then log "$name is already installed"; return 0; fi
+        work="$SRC/$name-src"
+        log "fetching $name from $srcurl"
+        sdir="$(fetch_source "$srcurl" "$name" "$work")"
+        if [ ! -f "$sdir/Makefile" ] && [ ! -f "$sdir/CMakeLists.txt" ] && [ ! -f "$sdir/meson.build" ] && [ ! -f "$sdir/configure" ] && [ ! -x "$sdir/build" ] && [ ! -f "$sdir/setup.py" ] && [ ! -f "$sdir/pyproject.toml" ] && [ ! -f "$sdir/Cargo.toml" ] && [ ! -f "$sdir/go.mod" ]; then
+            inner="$(find "$sdir" -mindepth 1 -maxdepth 1 -type d | head -1 || true)"
+            if [ -n "$inner" ]; then sdir="$inner"; fi
+        fi
+        auto_deps_hint "$sdir"
+        NAME="$name"; VERSION=""; DEPS=""; BUILD_SYS=""; CONFIGURE_ARGS=""; CMAKE_ARGS=""; MESON_ARGS=""; MAKE_ARGS=""
+        dest="$BIN/$name"; rm -rf "$dest"; mkdir -p "$dest"
+        log "building $name"
+        run_build "$sdir" "$dest" "$name"
+        log "installing $name to /"
+        (cd "$dest" && find . \( -type f -o -type l -o -type p \) | sed 's#^\./##') > "$DB/$name.files"
+        (cd "$dest" && tar -cf - .) | (cd / && tar -xpf -)
+        command -v ldconfig >/dev/null 2>&1 && ldconfig 2>/dev/null || true
+        log "installed $name ($(wc -l < "$DB/$name.files" | tr -d ' ') files)"
+        return
+    fi
+
+    # case 3: single arg that looks like a URL/path -> infer name
+    case "$arg1" in
+        */*|*.git|*.tar.*|*.tgz|*.tbz2|*.txz)
+            name="$(basename "$arg1")"
+            name="${name%.git}"; name="${name%.tar.gz}"; name="${name%.tar.xz}"; name="${name%.tar.bz2}"; name="${name%.tgz}"; name="${name%.tar.zst}"
+            name="$(echo "$name" | sed 's/-[0-9].*$//')" # strip version suffix
+            pkg_install "$arg1" "$name"
+            return
+            ;;
+    esac
+
+    die "unknown package '$arg1' (no recipe at $RECIPES/$arg1.recipe). Use: tcpm install <url> <name>"
 }
 
 pkg_remove() {
     name="${1:?package name required}"
-    [ -f "$DB/$name.files" ] || { echo "tcpm: $name is not installed" >&2; exit 1; }
-    echo "==> removing $name"
-    while IFS= read -r f; do rm -f "/$f" 2>/dev/null || true; done < "$DB/$name.files"
+    [ -f "$DB/$name.files" ] || die "$name is not installed"
+    log "removing $name"
     while IFS= read -r f; do
-        d="/$(dirname "$f")"
-        while [ "$d" != "/" ] && [ -d "$d" ]; do rmdir "$d" 2>/dev/null || break; d="$(dirname "$d")"; done
+        [ -n "$f" ] && rm -f "/$f" 2>/dev/null || true
     done < "$DB/$name.files"
-    rm -f "$DB/$name.files"
-    echo "==> removed $name"
+    # remove empty dirs deepest-first
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        d="/$(dirname "$f")"
+        while [ "$d" != "/" ] && [ -d "$d" ]; do
+            rmdir "$d" 2>/dev/null || break
+            d="$(dirname "$d")"
+        done
+    done < "$DB/$name.files"
+    rm -f "$DB/$name.files" "$DB/$name.version"
+    log "removed $name"
 }
 
-case "${1:-}" in
+cmd_info() {
+    name="${1:?package name required}"
+    if have_recipe "$name"; then
+        load_recipe "$name"
+        echo "name:    $NAME"
+        echo "version: ${VERSION:-unknown}"
+        echo "url:     ${URL:-(none)}"
+        echo "deps:    ${DEPS:-(none)}"
+        echo "build:   ${BUILD_SYS:-auto-detect}"
+        echo "installed: $(is_installed "$name" && echo yes || echo no)"
+    elif is_installed "$name"; then
+        echo "name:    $name"
+        echo "version: $(cat "$DB/$name.version" 2>/dev/null || echo unknown)"
+        echo "installed: yes (no recipe)"
+    else
+        die "unknown package '$name'"
+    fi
+}
+
+cmd_deps() {
+    name="${1:?package name required}"
+    have_recipe "$name" || die "no recipe for '$name'"
+    log "dependency tree for $name:"
+    resolve_deps "$name" | while read -r p; do
+        if is_installed "$p"; then echo "  [installed] $p"; else echo "  [missing]   $p"; fi
+    done
+}
+
+cmd="${1:-}"
+case "$cmd" in
     install) shift; pkg_install "$@" ;;
     remove|uninstall) shift; pkg_remove "$@" ;;
-    list) ensure_dirs; ls -1 "$DB" 2>/dev/null | sed 's/\.files$//' | sed '/^$/d' ;;
-    installed) [ -f "$DB/${2:?name required}.files" ] && echo "yes" || { echo "no"; exit 1; } ;;
+    list)
+        ensure_dirs
+        for f in "$DB"/*.files; do
+            [ -e "$f" ] || { echo "(none)"; exit 0; }
+            n="$(basename "$f" .files)"
+            v="$(cat "$DB/$n.version" 2>/dev/null || echo '?')"
+            printf '%-20s %s\n' "$n" "$v"
+        done
+        ;;
+    installed) shift; is_installed "${1:?}" && echo "yes" || { echo "no"; exit 1; } ;;
+    info) shift; cmd_info "$@" ;;
+    deps) shift; cmd_deps "$@" ;;
     -h|--help|help|"") usage ;;
-    *) echo "tcpm: unknown command: $1" >&2; usage; exit 1 ;;
+    *)
+        # shorthand: `tcpm python` / `tcpm gcc` / `tcpm hyprland`
+        if [ $# -ge 1 ]; then
+            pkg_install "$@"
+        else
+            usage
+        fi
+        ;;
 esac
